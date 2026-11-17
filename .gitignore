@@ -47,3 +47,5 @@ po/*~
 
 # RStudio Connect folder
 rsconnect/
+data/MFPT_merged_23Oct_guidance_scoring.xlsx
+dashboard.html

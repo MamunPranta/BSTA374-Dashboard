@@ -1,0 +1,162 @@
+---
+title: "Menstrual-friendly public toilets · Lehigh Valley audit (M1)"
+author: "Mamun Ur Rashid Pranta · BSTA 374"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: columns
+    vertical_layout: fill
+    source_code: embed
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+
+# ---- Packages ----
+library(flexdashboard)
+library(readxl)      # read the Excel file
+library(dplyr)       # data wrangling
+library(sf)          # spatial data
+library(tigris)      # county boundaries (study-area outline)
+library(leaflet)     # interactive map
+library(ggplot2)     # density map
+options(tigris_use_cache = TRUE)
+
+# ---- Part A: read the data (relative path) ----
+xlsx <- "data/MFPT_merged_23Oct_guidance_scoring.xlsx"
+fac  <- read_excel(xlsx, sheet = 1)   # one row per facility (555)
+toil <- read_excel(xlsx, sheet = 2)   # one row per toilet   (480)
+
+# The ID that links the two sheets is text, e.g. "NBET_01"
+fac$facility_id  <- as.character(fac$facility_id)
+toil$facility_id <- as.character(toil$facility_id)
+
+# Join check: toilet records with no facility record (expected: "UTPA_07")
+orphans <- setdiff(toil$facility_id, fac$facility_id)
+
+# Toilets a menstruating person can use: the auditor could get in (able = 1)
+# and it is a women's (1), gender-neutral (3) or family/unlabelled (4) toilet
+usable <- toil |>
+  filter(able == 1, toil_typ %in% c(1, 3, 4), facility_id %in% fac$facility_id)
+
+# Best MFPT Index per facility
+scores <- usable |>
+  group_by(facility_id) |>
+  summarise(mfpt = max(`MFPT INDEX`, na.rm = TRUE), .groups = "drop")
+
+# City area from the centre point number
+fac <- fac |>
+  mutate(city = case_when(center_point_name %in% c(1:9, 32:35)       ~ "Allentown",
+                          center_point_name %in% c(10:17, 29:31, 37) ~ "Bethlehem",
+                          TRUE                                       ~ "Easton"),
+         usable_toilet = facility_id %in% usable$facility_id,
+         toilet        = if_else(usable_toilet, "Yes", "No")) |>
+  left_join(scores, by = "facility_id")
+
+# Points: longitude first, GPS = EPSG:4326
+pts <- fac |>
+  filter(!is.na(Longitude), !is.na(Latitude)) |>
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326)
+dropped <- nrow(fac) - nrow(pts)          # rows without coordinates (expected: 0)
+
+# One summary per area (city area)
+by_city <- fac |>
+  group_by(city) |>
+  summarise(visited = n(), usable = sum(usable_toilet),
+            share = round(100 * usable / visited),
+            mean_mfpt = round(mean(mfpt, na.rm = TRUE), 2), .groups = "drop")
+
+# Study area outline: Lehigh and Northampton counties
+area <- counties(state = "PA", cb = TRUE, year = 2020, progress_bar = FALSE) |>
+  filter(NAME %in% c("Lehigh", "Northampton")) |>
+  st_transform(4326)
+
+# Numbers used in the text
+n_fac    <- nrow(fac)
+n_usable <- sum(fac$usable_toilet)
+pct      <- round(100 * n_usable / n_fac)
+```
+
+```{css, echo=FALSE}
+/* Let the About panel scroll inside its box, so no text is cut off */
+#about-data,
+#about-data .chart-stage,
+#about-data .chart-shim {
+  overflow-y: auto !important;
+}
+```
+
+Column {data-width=600}
+-----------------------------------------------------------------------
+
+### Audited facilities with and without a toilet a menstruating person could use · Allentown, Bethlehem and Easton areas · MFPT audit, 2026
+
+```{r map}
+pal <- colorFactor(c("#8C8C8C", "#1B7837"), levels = c("No", "Yes"))
+
+# Hover label: describes the point (no names or addresses)
+pts$lab <- paste0(pts$city, " area · centre point ", pts$center_point_name,
+                  " · usable toilet: ", pts$toilet,
+                  if_else(is.na(pts$mfpt), "",
+                          paste0(" · MFPT Index ", round(pts$mfpt, 2))))
+
+leaflet(pts) |>
+  addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+  addPolygons(data = area, fill = FALSE, color = "black", weight = 2,
+              dashArray = "5") |>                       # study-area outline
+  addCircleMarkers(radius = 4, stroke = FALSE, fillOpacity = 0.8,
+                   color = ~pal(toilet), label = ~lab) |>
+  addLegend("bottomright", pal = pal, values = ~toilet,
+            title = "Toilet a menstruating<br>person could use")
+```
+
+> Each dot is one of the `r n_fac` facilities the auditors visited. Green = it had a women's, gender-neutral or family toilet the auditor could enter (`r n_usable` facilities, `r pct`%); grey = it did not. There is no denominator: the dots show where the auditors went (34 zones around centre points), not where all toilets are.
+
+Column {data-width=400}
+-----------------------------------------------------------------------
+
+### Kernel density of usable toilets · replaces the time series (no dates) {data-height=550}
+
+```{r density}
+xy    <- st_transform(filter(pts, usable_toilet), 5070)   # metres
+xy_df <- as.data.frame(st_coordinates(xy))
+bb    <- st_bbox(xy)                                      # zoom to the audited area
+
+# City-area names, placed just above each city's facilities
+city_labs <- cbind(st_drop_geometry(xy), xy_df) |>
+  group_by(city) |>
+  summarise(X = mean(X), Y = max(Y) + 1500, .groups = "drop")
+
+ggplot() +
+  geom_sf(data = st_transform(area, 5070), fill = "grey97", colour = "grey30") +
+  stat_density_2d_filled(data = xy_df, aes(X, Y), contour_var = "ndensity",
+                         h = c(2000, 2000), n = 200,          # about 500 m smoothing
+                         breaks = c(0.05, 0.2, 0.4, 0.6, 0.8, 1),  # very low = not coloured
+                         alpha = 0.85) +
+  geom_point(data = xy_df, aes(X, Y), size = 0.4) +
+  geom_label(data = city_labs, aes(X, Y, label = city),   # white box, easy to read
+             fontface = "bold", size = 3.5, fill = "white",
+             label.size = 0, alpha = 0.9) +
+  coord_sf(crs = 5070, expand = FALSE,
+           xlim = c(bb[["xmin"]] - 2000, bb[["xmax"]] + 2000),
+           ylim = c(bb[["ymin"]] - 3000, bb[["ymax"]] + 4000)) +   # room for labels
+  labs(fill = "Relative density\n(1 = highest)") +
+  theme_void()
+```
+
+> Darker = more facilities with a usable toilet close together (about 500 m smoothing). Darkest: the Easton area (downtown Easton, Lower Nazareth Commons). This shows where audited usable toilets cluster, not where people live; blank areas were not audited.
+
+### About these data {#about-data data-height=450}
+
+::: {style="height: 100%; overflow-y: auto; padding-right: 8px;"}
+
+- **Outcome:** whether each visited facility had a toilet a menstruating person could use (a women's, gender-neutral or family/unlabelled toilet the auditor could enter), and the MFPT Index (0–1) of its best such toilet.
+- **Period:** one audit round, 2026, with no visit dates, so a kernel density map replaces the time series.
+- **Limitation:** the two auditors covered the city areas unevenly, so part of the differences between cities may come from who audited them.
+- **Geography:** `r n_fac` facility points in 34 audit zones (about 500 m around each centre point) in the Allentown (`r by_city$visited[by_city$city == "Allentown"]` facilities), Bethlehem (`r by_city$visited[by_city$city == "Bethlehem"]`) and Easton (`r by_city$visited[by_city$city == "Easton"]`) areas, Lehigh and Northampton counties, Pennsylvania.
+- **Population at risk:** none in this version; the maps show audited facilities, not risk. Women aged 15–49 (ACS) will be added later.
+- **Locations:** GPS points recorded by the auditors; `r dropped` rows dropped for missing coordinates.
+- **Areas without data:** everything outside the 34 audit zones. One toilet record (`r paste(orphans, collapse = ", ")`) has no facility record and is left out.
+- **Source:** Lehigh Valley Menstrual-Friendly Public Toilet (MFPT) audit, MFPT Index scored per the MFPT Guidance Note. County boundaries: US Census Bureau, via `tigris`.
+
+:::
