@@ -1,0 +1,434 @@
+---
+title: "Menstrual-friendly public toilets · Lehigh Valley audit (M2)"
+author: "Mamun Ur Rashid Pranta · BSTA 374"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: columns
+    vertical_layout: fill
+    source_code: embed
+    theme: cosmo
+runtime: shiny
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+
+# ---- Packages ----
+library(shiny)          # reactivity (M2)
+library(flexdashboard)
+library(readxl)         # read the Excel file
+library(dplyr)          # data wrangling
+library(sf)             # spatial data
+library(spatstat)       # kernel smoothing (Exercise 3)
+library(leaflet)        # interactive map
+library(ggplot2)        # zone comparison chart
+library(plotly)         # hover and zoom on the chart
+library(DT)             # table
+
+# ---- Read the data once (relative path) ----
+xlsx <- "data/MFPT_merged_23Oct_guidance_scoring.xlsx"
+fac  <- read_excel(xlsx, sheet = 1)   # one row per facility (555)
+toil <- read_excel(xlsx, sheet = 2)   # one row per toilet   (480)
+
+fac$facility_id  <- as.character(fac$facility_id)
+toil$facility_id <- as.character(toil$facility_id)
+orphans <- setdiff(toil$facility_id, fac$facility_id)   # expected: "UTPA_07"
+
+# Toilets a menstruating person can use: the auditor could get in (able = 1)
+# and it is a women's (1), gender-neutral (3) or family/unlabelled (4) toilet
+usable <- toil |>
+  filter(able == 1, toil_typ %in% c(1, 3, 4), facility_id %in% fac$facility_id)
+
+# Toilet features summarised to the facility ("any" = at least one toilet has it)
+feat_toil <- usable |>
+  group_by(facility_id) |>
+  summarise(f_bin  = any(mhm_disp == 1, na.rm = TRUE),    # menstrual disposal bin
+            f_prod = any(mhm_prod %in% c(1, 2, 3)),       # pads/tampons offered
+            .groups = "drop")
+
+# Centre point names and site types (MFPT poster workbook, Centerpoints sheet)
+cp_lookup <- data.frame(
+  center_point_name = c(1:29, 31, 34:37),
+  cp_name = c("PPL Center", "Coca-Cola Park", "West Park", "Ritter Elementary School",
+              "Wescosville P&R", "LANTA", "Allentown Public Library",
+              "Cedar Creek Parkway", "Lehigh Valley Mall", "Bethlehem City Hall",
+              "Westgate", "Spring Garden Elementary School", "William Penn Elementary School",
+              "William Penn P&R", "Bethlehem Township Municipal Park", "New Bethany",
+              "The Outlets at Wind Creek", "Easton Public Market", "Paxinosa Elementary School",
+              "Lower Nazareth Commons", "Easton Area Neighborhood Center", "Heil Park",
+              "Palmer Park Mall", "Fairview Park", "Riverview Park",
+              "Charles Chrin Community Center", "25th St Plaza", "Avona Elementary School",
+              "Bethlehem Square", "Monocacy Park", "Airport Shopping Center",
+              "Union Terrace Park", "College Hill Cafe", "Stefko Shops"),
+  site_type = c("Downtown/commercial", "Public space", "Public space", "Residential",
+                "Transit", "Transit", "Public space", "Public space", "Shopping mall",
+                "Downtown/commercial", "Shopping mall", "Residential", "Residential",
+                "Transit", "Public space", "Public space", "Shopping mall",
+                "Downtown/commercial", "Residential", "Shopping mall", "Public space",
+                "Public space", "Shopping mall", "Public space", "Public space",
+                "Public space", "Shopping mall", "Residential", "Shopping mall",
+                "Public space", "Shopping mall", "Public space", "Downtown/commercial",
+                "Transit"))
+
+# One row per facility, with every feature as TRUE / FALSE
+# (NA = not in that feature's denominator)
+fac <- fac |>
+  mutate(city = case_when(center_point_name %in% c(1:9, 32:35)       ~ "Allentown",
+                          center_point_name %in% c(10:17, 29:31, 37) ~ "Bethlehem",
+                          TRUE                                       ~ "Easton"),
+         f_usable = facility_id %in% usable$facility_id) |>
+  left_join(feat_toil, by = "facility_id") |>
+  mutate(f_noperm = if_else(f_usable & permiss != 88, permiss == 0, NA),  # no need to ask staff
+         f_24h    = if_else(f_usable & hrs != 88, hrs == 1, NA)) |>        # open 24 hours
+  # (88 = "don't know": left out of that feature's share)
+  left_join(cp_lookup, by = "center_point_name")
+
+# The features the reader can choose (label shown = column used)
+features <- c("Usable toilet"                  = "f_usable",
+              "Menstrual disposal bin"         = "f_bin",
+              "No permission needed to use it" = "f_noperm",
+              "Menstrual products offered"     = "f_prod",
+              "Open 24 hours"                  = "f_24h")
+denom_text <- function(col) {
+  if (col == "f_usable") "places visited" else "places with a usable toilet"
+}
+
+# Points in metres (UTM 18N), with their coordinates as columns
+fac_utm <- fac |>
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326) |>
+  st_transform(32618)
+xy <- st_coordinates(fac_utm)
+fac_utm$X <- xy[, 1]
+fac_utm$Y <- xy[, 2]
+
+# ---- Privacy switches ----
+GEOMASK    <- TRUE    # move every place a random 20-100 m before mapping
+SHOW_NAMES <- FALSE   # FALSE = labels say "Place 3", not the business name
+
+# Geomask ("donut masking"): each place moves in a random direction by a
+# random distance between 20 and 100 m. The seed makes it the same every run.
+if (GEOMASK) {
+  set.seed(374)
+  angle <- runif(nrow(fac_utm), 0, 2 * pi)
+  dist  <- runif(nrow(fac_utm), 20, 100)
+  fac_utm$X <- fac_utm$X + dist * cos(angle)
+  fac_utm$Y <- fac_utm$Y + dist * sin(angle)
+  fac_utm <- fac_utm |>
+    st_drop_geometry() |>
+    st_as_sf(coords = c("X", "Y"), crs = 32618, remove = FALSE)
+}
+
+# Label used for each place on the maps
+fac_utm <- fac_utm |>
+  group_by(center_point_name) |>
+  mutate(place_lab = if (SHOW_NAMES) coalesce(fac_name, facility_id)
+                     else paste("Place", row_number())) |>
+  ungroup()
+
+# ---- Audit zones (one per centre point) ----
+# Zone = 300 m around every facility visited at that centre point, merged.
+zone_poly_utm <- fac_utm |>
+  group_by(center_point_name) |>
+  summarise(.groups = "drop") |>          # all points of a zone together
+  st_buffer(300) |>
+  left_join(cp_lookup, by = "center_point_name")
+zone_win <- setNames(lapply(seq_len(nrow(zone_poly_utm)), function(k)
+  as.mask(as.owin(st_geometry(zone_poly_utm)[k]), eps = 20)),   # 20 m pixels
+  zone_poly_utm$center_point_name)
+zone_poly_wgs <- st_transform(zone_poly_utm, 4326)
+zone_lab_wgs  <- st_transform(st_point_on_surface(zone_poly_utm), 4326)
+
+# Zones for the dropdown, grouped by city area; default = 8 largest zones
+cities    <- c("Allentown", "Bethlehem", "Easton")
+zone_info <- fac |> count(city, center_point_name, cp_name, name = "visited")
+zone_info <- arrange(zone_info, city, desc(visited))   # largest zones first
+zone_choices <- lapply(split(zone_info, zone_info$city), function(z)
+  setNames(as.character(z$center_point_name), z$cp_name))
+default_zones <- function(cc) {
+  zone_info |> filter(city == cc) |> arrange(desc(visited)) |>
+    slice_head(n = 8) |> pull(center_point_name) |> as.character()
+}
+
+# ---- Colour classes fixed once, the same in every panel and every selection ----
+# (5 classes each, so the legend stays small)
+pal_share <- colorBin("YlGnBu", domain = c(0, 100), bins = seq(0, 100, 20),
+                      na.color = "transparent")
+dens_bins <- c(0.02, 0.5, 5, 25, 100, 1000)          # places per km²
+pal_dens  <- colorBin("YlOrRd", domain = range(dens_bins), bins = dens_bins,
+                      na.color = "transparent")
+
+# Exact 95% interval for a share (in %)
+ci_lo <- function(y, n) 100 * ifelse(y == 0, 0, qbeta(0.025, y, n - y + 1))
+ci_hi <- function(y, n) 100 * ifelse(y == n, 1, qbeta(0.975, y + 1, n - y))
+
+# ---- One zone map (the same function draws every panel of the grid) ----
+zone_map <- function(cp, letter, col, layer, bw, min_n, show_pts) {
+  zp <- zone_poly_wgs[zone_poly_wgs$center_point_name == cp, ]
+  bb <- st_bbox(zp)
+  m  <- leaflet(options = leafletOptions(zoomControl = FALSE)) |>
+    addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+    addPolygons(data = zp, fill = FALSE, color = "black", weight = 1.5, dashArray = "4") |>
+    fitBounds(bb[["xmin"]], bb[["ymin"]], bb[["xmax"]], bb[["ymax"]])
+
+  d <- fac_utm[fac_utm$center_point_name == cp & !is.na(fac_utm[[col]]), ]
+  n <- nrow(d)
+  if (n == 0) {
+    return(addControl(m, html = paste0("<b>", letter, " · ", zp$cp_name,
+                                       "</b><br>no facilities in this group"),
+                      position = "topright"))
+  }
+  has <- d[[col]]
+  y   <- sum(has)
+
+  # Kernel densities on the zone window (same bandwidth for all layers)
+  pp  <- ppp(d$X, d$Y, window = zone_win[[as.character(cp)]])
+  den <- density.ppp(pp, sigma = bw, edge = FALSE)
+  dens_of <- function(keep) {
+    if (any(keep)) density.ppp(pp[keep], sigma = bw, edge = FALSE) else den * 0
+  }
+
+  if (layer == "share") {                       # share with the feature, in %
+    num  <- dens_of(has)
+    near <- den$v * 2 * pi * bw^2               # weighted number of places nearby
+    s    <- den
+    s$v  <- pmin(pmax(100 * num$v / den$v, 0), 100)
+    s$v[!is.na(near) & near < min_n - 0.5] <- NA  # hide spots with too few places
+    pal  <- pal_share
+  } else {                                      # density of "yes" or "no" places
+    s    <- dens_of(if (layer == "yes") has else !has)
+    s$v  <- pmin(s$v * 1e6, 999)                # places per km²
+    pal  <- pal_dens
+  }
+
+  # Image -> raster on the same grid (spatstat's row 1 is the bottom row)
+  if (any(!is.na(s$v))) {
+    r <- terra::rast(nrows = s$dim[1], ncols = s$dim[2],
+                     xmin = s$xrange[1], xmax = s$xrange[2],
+                     ymin = s$yrange[1], ymax = s$yrange[2], crs = "EPSG:32618")
+    terra::values(r) <- as.vector(t(s$v[s$dim[1]:1, , drop = FALSE]))
+    m <- addRasterImage(m, r, colors = pal, opacity = 0.75, maxBytes = 8 * 1024^2)
+  }
+
+  if (show_pts) {
+    p <- st_transform(d, 4326)
+    p$has <- has
+    if (layer == "yes") p <- p[p$has, ]
+    if (layer == "no")  p <- p[!p$has, ]
+    if (nrow(p) > 0) {
+      p$fillcol <- ifelse(p$has, "#1B7837", "#8C8C8C")
+      p$lab     <- paste0(p$place_lab, " · ", ifelse(p$has, "yes", "no"))
+      m <- addCircleMarkers(m, data = p, radius = 4, weight = 1, color = "white",
+                            fillColor = ~fillcol, fillOpacity = 0.9, label = ~lab)
+    }
+  }
+
+  addControl(m, position = "topright",
+             html = sprintf("<b>%s · %s</b><br>%d of %d (%.0f%%)",
+                            letter, zp$cp_name, y, n, 100 * y / n))
+}
+```
+
+```{css, echo=FALSE}
+/* Compact map legends and labels, so they fit the small panels */
+.leaflet .info.legend { font-size: 10px; line-height: 12px; padding: 3px 6px; }
+.leaflet .info.legend i { width: 12px; height: 12px; margin-right: 4px; }
+.leaflet .leaflet-control { font-size: 11px; }
+```
+
+Column {.sidebar data-width=290}
+-----------------------------------------------------------------------
+
+```{r controls}
+selectInput("city", "City area", choices = cities, selected = "Allentown")
+
+selectizeInput("zones", "Audit zones in the map grid (up to 8)",
+               choices = zone_choices, selected = default_zones("Allentown"),
+               multiple = TRUE, options = list(maxItems = 8))
+
+selectInput("feature", "Audit feature", choices = features, selected = "f_usable")
+
+radioButtons("layer", "What the maps show",
+             choices = c("Share of places with the feature (smoothed)" = "share",
+                         "Density of places WITH the feature (green)"  = "yes",
+                         "Density of places WITHOUT the feature (grey)" = "no"))
+
+sliderInput("bw", "Smoothing bandwidth (m)",
+            min = 100, max = 2000, value = 300, step = 50)
+
+sliderInput("min_n", "Share map only: hide spots with fewer than this many audited places nearby",
+            min = 1, max = 10, value = 3, step = 1)
+
+checkboxInput("show_pts", "Show audited places", value = TRUE)
+
+# A new city area fills the grid with its 8 largest zones
+observeEvent(input$city, {
+  updateSelectizeInput(session, "zones", selected = default_zones(input$city))
+}, ignoreInit = TRUE)
+
+# Wait until the bandwidth slider stops moving before redrawing
+bw_d <- debounce(reactive(input$bw), 400)
+
+feat_name <- reactive(names(features)[features == input$feature])
+
+# One reactive summary: one row per audit zone for the selected feature
+by_cp <- reactive({
+  col <- input$feature
+  fac |>
+    filter(!is.na(.data[[col]])) |>
+    group_by(city, center_point_name, cp_name, site_type) |>
+    summarise(n = n(), yes = sum(.data[[col]]), .groups = "drop") |>
+    mutate(share = 100 * yes / n, lo = ci_lo(yes, n), hi = ci_hi(yes, n))
+})
+```
+
+Pick a **city area**: the grid fills with its largest audit zones (you can
+swap zones). Pick a **feature** and **what the maps show**; every panel
+changes together. Move the **bandwidth** to compare street scale (small) with
+the whole zone (large).
+
+Column {data-width=680}
+-----------------------------------------------------------------------
+
+### Selected city area and feature {data-height=120}
+
+```{r valuebox}
+renderValueBox({
+  one <- filter(by_cp(), city == input$city)
+  y <- sum(one$yes)
+  n <- sum(one$n)
+  valueBox(paste0(round(100 * y / n), "%"),
+           caption = sprintf("%s · %s area: %d of %d %s · 95%% CI %.0f–%.0f%%",
+                             feat_name(), input$city, y, n, denom_text(input$feature),
+                             ci_lo(y, n), ci_hi(y, n)),
+           icon = "fa-map-marker", color = "primary")
+})
+```
+
+### Audit zones, side by side · the same map zoomed on each zone (A–H), with an overview of all zones
+
+```{r zone-grid}
+# Eight zone panels: each calls zone_map() for one selected zone
+make_zone_panel <- function(i) {
+  force(i)
+  renderLeaflet({
+    z <- input$zones
+    validate(need(length(z) >= i, "Add another zone in the sidebar to fill this panel."))
+    zone_map(as.numeric(z[i]), LETTERS[i], input$feature, input$layer,
+             bw_d(), input$min_n, input$show_pts)
+  })
+}
+for (i in 1:8) output[[paste0("z", i)]] <- make_zone_panel(i)
+
+# Overview: all audit zones, with the letters of the panels and the one legend
+output$overview <- renderLeaflet({
+  req(input$zones)                            # nothing to show without zones
+  col <- input$feature
+  z   <- as.numeric(input$zones)
+  d   <- st_transform(fac_utm[!is.na(fac_utm[[col]]), ], 4326)
+  d$fillcol <- ifelse(d[[col]], "#1B7837", "#8C8C8C")
+  zp  <- zone_poly_wgs[zone_poly_wgs$center_point_name %in% z, ]
+  zl  <- zone_lab_wgs[zone_lab_wgs$center_point_name %in% z, ]
+  zl$letter <- LETTERS[match(zl$center_point_name, z)]
+
+  m <- leaflet(d, options = leafletOptions(zoomControl = FALSE)) |>
+    addProviderTiles(providers$Esri.WorldGrayCanvas) |>
+    addCircleMarkers(radius = 2, stroke = FALSE, fillColor = ~fillcol, fillOpacity = 0.8) |>
+    addPolygons(data = zp, fill = FALSE, color = "black", weight = 1.5) |>
+    addLabelOnlyMarkers(data = zl, label = ~letter,
+                        labelOptions = labelOptions(noHide = TRUE, direction = "top",
+                                                    style = list("font-weight" = "bold"))) |>
+    addControl("<b>Overview</b> · letters = panels", position = "topleft")
+
+  if (input$layer == "share") {
+    addLegend(m, "bottomright", pal = pal_share, values = c(0, 100),
+              labFormat = labelFormat(suffix = "%"),
+              title = paste0("% with feature<br>bw ", bw_d(), " m"))
+  } else {
+    addLegend(m, "bottomright", pal = pal_dens, values = range(dens_bins),
+              labFormat = labelFormat(digits = 2, big.mark = ","),
+              title = paste0(if (input$layer == "yes") "WITH" else "WITHOUT",
+                             " · places/km²<br>bw ", bw_d(), " m"))
+  }
+})
+
+cell <- function(id) div(style = "height: 100%; padding: 2px;",
+                         leafletOutput(id, height = "100%"))
+fillCol(
+  fillRow(cell("z1"), cell("z2"), cell("z3")),
+  fillRow(cell("z4"), cell("z5"), cell("z6")),
+  fillRow(cell("z7"), cell("z8"), cell("overview"))
+)
+```
+
+> Each panel is the same map, zoomed on one audit zone (letters match the overview, bottom right). Colours use one scale in every panel, given in the overview legend: the share in %, or the density in audited places per km². Green dots have the feature, grey dots do not; the dashed line is the zone (300 m around the places audited).
+
+Column {.tabset data-width=380}
+-----------------------------------------------------------------------
+
+### Zone comparison
+
+```{r zone-chart}
+renderPlotly({
+  d_all <- by_cp()
+  p0  <- 100 * sum(d_all$yes) / sum(d_all$n)        # share in all three areas
+  z   <- as.numeric(input$zones)
+  d   <- d_all |>
+    filter(city == input$city) |>
+    mutate(letter = LETTERS[match(center_point_name, z)],
+           lab    = ifelse(is.na(letter), cp_name, paste0(letter, " · ", cp_name)),
+           grid   = ifelse(is.na(letter), "Not in the map grid", "In the map grid"),
+           txt    = sprintf("%s<br>%d of %d: %.0f%% (95%% CI %.0f–%.0f%%)",
+                            cp_name, yes, n, share, lo, hi))
+
+  p <- ggplot(d, aes(y = reorder(lab, share))) +
+    geom_vline(xintercept = p0, linetype = 2, colour = "grey40") +
+    geom_segment(aes(x = lo, xend = hi, yend = reorder(lab, share)), colour = "grey60") +
+    geom_point(aes(x = share, colour = grid, text = txt), size = 2.5) +
+    scale_colour_manual(values = c("In the map grid" = "#B2182B",
+                                   "Not in the map grid" = "grey40"), name = NULL) +
+    scale_x_continuous(limits = c(0, 100)) +
+    labs(x = paste0(feat_name(), " (% of ", denom_text(input$feature), ")",
+                "\nDashed line = overall share across all three areas"), y = NULL) +
+    theme_minimal()
+
+  ggplotly(p, tooltip = "text")
+})
+```
+
+> One row per audit zone in the selected city area: the dot is the share, the grey line its 95% confidence interval, and the dashed line the share in all three areas. A zone whose whole line sits to one side of the dashed line is clearly better or worse than average; a long line means few places were audited, so the zone may only look different by chance.
+
+### Zones table
+
+```{r table}
+renderDT({
+  z <- as.numeric(input$zones)
+  by_cp() |>
+    filter(city == input$city) |>
+    arrange(desc(share)) |>
+    transmute(Panel = ifelse(is.na(match(center_point_name, z)), "",
+                             LETTERS[match(center_point_name, z)]),
+              `Audit zone` = cp_name, `Site type` = site_type,
+              Places = n, `With feature` = yes,
+              `Share (%)` = round(share),
+              `95% CI (%)` = sprintf("%.0f–%.0f", lo, hi)) |>
+    datatable(rownames = FALSE, options = list(pageLength = 15, dom = "tip"))
+})
+```
+
+### About these data
+
+::: {style="height: 100%; overflow-y: auto; padding-right: 8px;"}
+
+- **What you can choose:** the city area, the audit zones shown in the grid (up to 8), the audit feature, what the maps show, the smoothing bandwidth, and the threshold for hiding sparse spots. All panels follow these choices.
+- **How the zones were chosen:** each centre point is a site in one of five categories (downtown/commercial, shopping mall, transit, public space, residential); auditors visited places within about 500 m of it, and zones were chosen not to overlap. A "city area" includes nearby townships (for example, Whitehall, Wescosville, Bethlehem Township, Palmer Township and Lower Nazareth).
+- **Why a grid of zones:** the audit zones are small and scattered (about 500 m around each of 34 centre points, chosen not to overlap), so one map of a whole city hides them. The grid shows the same map zoomed on several zones at once, so a change appears in every zone together.
+- **What the maps show:** (1) the **share** of audited places with the feature, smoothed with a Gaussian kernel (density of places with the feature divided by the density of all places); or (2) the **density** of places with the feature, or (3) without it, in places per km². The share does not simply show where the auditors went; the densities do.
+- **Outcome:** "usable toilet" = a women's, gender-neutral or family/unlabelled toilet the auditor could enter, counted among all places visited. The other features are counted among places with a usable toilet. "Don't know" answers are left out.
+- **Period:** one audit round, 2026, with no visit dates, so a feature dropdown replaces the period slider, and the zone comparison replaces the time series.
+- **Uncertainty:** the value box, the zone comparison and the table give exact 95% confidence intervals; spots with few audited places nearby can be hidden on the share map.
+- **Limitation:** the two auditors covered the city areas unevenly, so part of the differences between cities may come from who audited them.
+- **Geography:** `r nrow(fac)` facility points in 34 audit zones in the Allentown, Bethlehem and Easton areas (Lehigh and Northampton counties, Pennsylvania). Areas outside the zones have no data.
+- **Locations:** GPS points recorded by the auditors, then geomasked: each place is moved a random 20–100 m, and places are labelled by number, not by name. One toilet record (`r paste(orphans, collapse = ", ")`) has no facility record and is left out.
+- **Source:** Lehigh Valley Menstrual-Friendly Public Toilet (MFPT) audit, MFPT Index scored per the MFPT Guidance Note.
+
+:::
